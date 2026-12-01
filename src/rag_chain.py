@@ -10,7 +10,6 @@ HimSafar - RAG Pipeline
 
 import os
 import re
-import shutil
 from functools import lru_cache
 
 from langchain_huggingface import HuggingFaceEmbeddings
@@ -20,8 +19,6 @@ from langchain.prompts import ChatPromptTemplate
 from langchain.schema.output_parser import StrOutputParser
 from tavily import TavilyClient
 
-# Reuse the document-loading and splitting functions
-# from your existing build_index.py.
 from build_index import load_documents, split_documents
 
 
@@ -30,16 +27,6 @@ from build_index import load_documents, split_documents
 # =========================================
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-PERSIST_DIR = os.path.abspath(
-    os.path.join(
-        BASE_DIR,
-        "..",
-        "data",
-        "processed",
-        "chroma_db"
-    )
-)
 
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
@@ -275,53 +262,23 @@ def web_search(query, tavily_api_key):
 
 
 # =========================================
-# LOAD OR BUILD CHROMADB
+# BUILD IN-MEMORY CHROMADB
 # =========================================
 
 @lru_cache(maxsize=1)
 def load_vector_store():
     """
-    Load existing ChromaDB.
-    If missing or empty, automatically build it from data/raw.
+    Build ChromaDB in memory from data/raw documents.
+
+    No persistent database is written to the repository.
+    This avoids SQLite read-only errors on Streamlit Cloud.
     """
 
-    print("DEBUG: Checking ChromaDB index...")
+    print("DEBUG: Building in-memory ChromaDB index...")
 
     embeddings = HuggingFaceEmbeddings(
         model_name=EMBEDDING_MODEL
     )
-
-    # Try loading the existing database first.
-    if os.path.isdir(PERSIST_DIR):
-
-        try:
-            vector_store = Chroma(
-                persist_directory=PERSIST_DIR,
-                embedding_function=embeddings
-            )
-
-            document_count = vector_store._collection.count()
-
-            print(
-                "DEBUG: Existing ChromaDB document count:",
-                document_count
-            )
-
-            if document_count > 0:
-                print("DEBUG: Existing ChromaDB loaded successfully.")
-                return vector_store
-
-            print("DEBUG: Existing ChromaDB is empty. Rebuilding.")
-
-        except Exception as e:
-            print("DEBUG: Could not load existing ChromaDB:", e)
-
-    else:
-        print("DEBUG: ChromaDB directory does not exist.")
-
-    # Remove an empty or unusable database before rebuilding.
-    if os.path.exists(PERSIST_DIR):
-        shutil.rmtree(PERSIST_DIR)
 
     print("DEBUG: Loading raw text documents...")
 
@@ -338,21 +295,15 @@ def load_vector_store():
             "No document chunks were created. Check data/raw."
         )
 
-    os.makedirs(
-        os.path.dirname(PERSIST_DIR),
-        exist_ok=True
-    )
-
-    print("DEBUG: Building new ChromaDB index...")
+    print("DEBUG: Creating in-memory ChromaDB...")
 
     vector_store = Chroma.from_documents(
         documents=chunks,
-        embedding=embeddings,
-        persist_directory=PERSIST_DIR
+        embedding=embeddings
     )
 
     print(
-        "DEBUG: New ChromaDB successfully built. Documents:",
+        "DEBUG: In-memory ChromaDB built successfully. Chunks:",
         vector_store._collection.count()
     )
 
@@ -436,8 +387,6 @@ def get_context(question, vector_store, tavily_api_key=None):
 
     # STEP 1: LIVE INFORMATION QUESTIONS
 
-    # Check this first so a question asking for current
-    # destination information goes to Tavily.
     if needs_live_search(question):
 
         print("DEBUG: Live information question detected.")
@@ -494,9 +443,6 @@ def get_context(question, vector_store, tavily_api_key=None):
         except Exception as e:
             print("Local destination retrieval failed:", e)
 
-        # Keep destination answers local-only.
-        # This prevents unrelated web results replacing
-        # the intended knowledge-base answer.
         print("DEBUG: No local destination documents found.")
 
         return "", "general_knowledge", []
@@ -595,7 +541,7 @@ def ask(question, groq_api_key, tavily_api_key=None):
 
     question = question.strip()
 
-    # Load or automatically build ChromaDB.
+    # Load or build in-memory ChromaDB.
     vector_store = load_vector_store()
 
     # Retrieve context.
