@@ -2,14 +2,15 @@
 """
 HimSafar - RAG Pipeline
 
-1. Current weather, road conditions and live updates -> Tavily.
-2. Destination and tourism questions -> Local ChromaDB first.
+1. Live information (weather, roads, distance, travel time) -> Tavily.
+2. Destination questions -> Local ChromaDB first.
 3. Other normal travel questions -> Local ChromaDB first, Tavily fallback.
 4. Groq generates grounded answers.
 """
 
 import os
 import re
+import shutil
 from functools import lru_cache
 
 from langchain_huggingface import HuggingFaceEmbeddings
@@ -19,7 +20,9 @@ from langchain.prompts import ChatPromptTemplate
 from langchain.schema.output_parser import StrOutputParser
 from tavily import TavilyClient
 
-from build_index import ensure_vector_store
+# Reuse the document-loading and splitting functions
+# from your existing build_index.py.
+from build_index import load_documents, split_documents
 
 
 # =========================================
@@ -92,10 +95,7 @@ NO_SOURCE_MESSAGE = (
 # =========================================
 
 def is_destination_question(question):
-    """
-    Detect general tourism and destination questions.
-    These questions should use the local knowledge base.
-    """
+    """Detect general tourism and destination questions."""
 
     keywords = [
         "best place",
@@ -120,7 +120,10 @@ def is_destination_question(question):
 
     question_lower = question.lower().strip()
 
-    return any(keyword in question_lower for keyword in keywords)
+    return any(
+        keyword in question_lower
+        for keyword in keywords
+    )
 
 
 # =========================================
@@ -128,19 +131,19 @@ def is_destination_question(question):
 # =========================================
 
 def needs_live_search(question):
-    """Detect questions that genuinely require current information."""
+    """Detect questions that require current information."""
 
     live_keywords = [
+        # Original live-search keywords
         "latest",
+        "current",
         "currently",
-        "right now",
         "today",
         "tomorrow",
-        "this week",
-        "live update",
-        "live status",
-        "weather",
+        "right now",
+        "live",
         "forecast",
+        "weather",
         "temperature",
         "snowfall",
         "rainfall",
@@ -155,8 +158,15 @@ def needs_live_search(question):
         "weather update",
         "snow update",
         "current status",
+
+        # Additional live-information keywords
+        "this week",
+        "live update",
+        "live status",
         "current road",
         "current weather",
+
+        # Distance and travel-time questions
         "distance",
         "how far",
         "travel time",
@@ -167,7 +177,9 @@ def needs_live_search(question):
         "driving distance",
         "distance between",
         "manali to kaza",
-        "kaza to manali"
+        "kaza to manali",
+        "route",
+        "road route"
     ]
 
     question_lower = question.lower().strip()
@@ -187,6 +199,7 @@ def needs_live_search(question):
     print("\n========== SEARCH TYPE DEBUG ==========")
     print("Question:", question)
     print("Matched live keywords:", matched_keywords)
+    print("Live search required:", bool(matched_keywords))
     print("=======================================\n")
 
     return bool(matched_keywords)
@@ -262,30 +275,86 @@ def web_search(query, tavily_api_key):
 
 
 # =========================================
-# LOAD CHROMADB
+# LOAD OR BUILD CHROMADB
 # =========================================
 
 @lru_cache(maxsize=1)
 def load_vector_store():
-    """Initialize and cache ChromaDB."""
+    """
+    Load existing ChromaDB.
+    If missing or empty, automatically build it from data/raw.
+    """
 
     print("DEBUG: Checking ChromaDB index...")
-
-    ensure_vector_store()
-
-    print("DEBUG: Initializing embedding model...")
 
     embeddings = HuggingFaceEmbeddings(
         model_name=EMBEDDING_MODEL
     )
 
-    # Use the default collection to match build_index.py.
-    vector_store = Chroma(
-        persist_directory=PERSIST_DIR,
-        embedding_function=embeddings
+    # Try loading the existing database first.
+    if os.path.isdir(PERSIST_DIR):
+
+        try:
+            vector_store = Chroma(
+                persist_directory=PERSIST_DIR,
+                embedding_function=embeddings
+            )
+
+            document_count = vector_store._collection.count()
+
+            print(
+                "DEBUG: Existing ChromaDB document count:",
+                document_count
+            )
+
+            if document_count > 0:
+                print("DEBUG: Existing ChromaDB loaded successfully.")
+                return vector_store
+
+            print("DEBUG: Existing ChromaDB is empty. Rebuilding.")
+
+        except Exception as e:
+            print("DEBUG: Could not load existing ChromaDB:", e)
+
+    else:
+        print("DEBUG: ChromaDB directory does not exist.")
+
+    # Remove an empty or unusable database before rebuilding.
+    if os.path.exists(PERSIST_DIR):
+        shutil.rmtree(PERSIST_DIR)
+
+    print("DEBUG: Loading raw text documents...")
+
+    documents = load_documents()
+
+    print("DEBUG: Loaded source documents:", len(documents))
+
+    chunks = split_documents(documents)
+
+    print("DEBUG: Created document chunks:", len(chunks))
+
+    if not chunks:
+        raise ValueError(
+            "No document chunks were created. Check data/raw."
+        )
+
+    os.makedirs(
+        os.path.dirname(PERSIST_DIR),
+        exist_ok=True
     )
 
-    print("DEBUG: ChromaDB loaded successfully.")
+    print("DEBUG: Building new ChromaDB index...")
+
+    vector_store = Chroma.from_documents(
+        documents=chunks,
+        embedding=embeddings,
+        persist_directory=PERSIST_DIR
+    )
+
+    print(
+        "DEBUG: New ChromaDB successfully built. Documents:",
+        vector_store._collection.count()
+    )
 
     return vector_store
 
@@ -299,7 +368,7 @@ def retrieve_local_documents(
     vector_store,
     destination_query=False
 ):
-    """Retrieve documents and print diagnostic information."""
+    """Retrieve relevant documents from ChromaDB."""
 
     print("\n========== RETRIEVAL DEBUG ==========")
     print("Question:", question)
@@ -312,8 +381,8 @@ def retrieve_local_documents(
     print("Documents returned by ChromaDB:", len(results))
 
     if not results:
-        print("ERROR: ChromaDB returned ZERO documents.")
-        print("=====================================\n")
+        print("DEBUG: ChromaDB returned zero documents.")
+        print("=====================================")
         return []
 
     for index, (doc, score) in enumerate(results):
@@ -327,18 +396,16 @@ def retrieve_local_documents(
         print("Source:", source)
         print("Content:", doc.page_content[:250])
 
-    # Destination questions use the local knowledge base.
-    # Accept the retrieved top results rather than sending
-    # the question to Tavily because of the distance threshold.
-
+    # Destination questions use the top retrieved documents
+    # without applying the distance threshold.
     if destination_query:
 
         relevant_docs = [
             doc for doc, score in results
         ]
 
-        print("\nDestination question detected.")
-        print("Using retrieved local documents.")
+        print("DEBUG: Destination question detected.")
+        print("DEBUG: Using retrieved local documents.")
 
     else:
 
@@ -349,7 +416,7 @@ def retrieve_local_documents(
         ]
 
     print(
-        "\nRelevant local documents:",
+        "Relevant local documents:",
         len(relevant_docs),
         "out of",
         len(results)
@@ -367,44 +434,10 @@ def retrieve_local_documents(
 
 def get_context(question, vector_store, tavily_api_key=None):
 
-    destination_query = is_destination_question(question)
+    # STEP 1: LIVE INFORMATION QUESTIONS
 
-    # STEP 1: DESTINATION QUESTIONS ALWAYS USE LOCAL DATA
-
-    if destination_query:
-
-        print("DEBUG: Destination question detected.")
-        print("DEBUG: Local knowledge base is mandatory.")
-
-        try:
-            relevant_docs = retrieve_local_documents(
-                question,
-                vector_store,
-                destination_query=True
-            )
-
-            if relevant_docs:
-
-                print("DEBUG: Using local destination knowledge.")
-
-                return (
-                    format_docs(relevant_docs),
-                    "local",
-                    relevant_docs
-                )
-
-        except Exception as e:
-            print("Local retrieval failed:", e)
-
-        # Do not silently replace local destination information
-        # with unrelated live web search results.
-
-        print("DEBUG: No local destination documents found.")
-
-        return "", "general_knowledge", []
-
-    # STEP 2: LIVE INFORMATION QUESTIONS
-
+    # Check this first so a question asking for current
+    # destination information goes to Tavily.
     if needs_live_search(question):
 
         print("DEBUG: Live information question detected.")
@@ -415,7 +448,6 @@ def get_context(question, vector_store, tavily_api_key=None):
             return "", "general_knowledge", []
 
         try:
-
             web_results = web_search(
                 question,
                 tavily_api_key
@@ -435,13 +467,46 @@ def get_context(question, vector_store, tavily_api_key=None):
 
         return "", "general_knowledge", []
 
+    # STEP 2: DESTINATION QUESTIONS - LOCAL FIRST
+
+    if is_destination_question(question):
+
+        print("DEBUG: Destination question detected.")
+        print("DEBUG: Trying local ChromaDB first.")
+
+        try:
+            relevant_docs = retrieve_local_documents(
+                question,
+                vector_store,
+                destination_query=True
+            )
+
+            if relevant_docs:
+
+                print("DEBUG: Using local destination knowledge.")
+
+                return (
+                    format_docs(relevant_docs),
+                    "local",
+                    relevant_docs
+                )
+
+        except Exception as e:
+            print("Local destination retrieval failed:", e)
+
+        # Keep destination answers local-only.
+        # This prevents unrelated web results replacing
+        # the intended knowledge-base answer.
+        print("DEBUG: No local destination documents found.")
+
+        return "", "general_knowledge", []
+
     # STEP 3: OTHER NORMAL QUESTIONS - LOCAL FIRST
 
     print("DEBUG: Normal travel question detected.")
     print("DEBUG: Trying local ChromaDB first.")
 
     try:
-
         relevant_docs = retrieve_local_documents(
             question,
             vector_store
@@ -469,7 +534,6 @@ def get_context(question, vector_store, tavily_api_key=None):
         print("DEBUG: Trying Tavily fallback.")
 
         try:
-
             web_results = web_search(
                 question,
                 tavily_api_key
@@ -531,20 +595,17 @@ def ask(question, groq_api_key, tavily_api_key=None):
 
     question = question.strip()
 
-    # Load database
-
+    # Load or automatically build ChromaDB.
     vector_store = load_vector_store()
 
-    # Retrieve context
-
+    # Retrieve context.
     context, source_type, raw_sources = get_context(
         question,
         vector_store,
         tavily_api_key
     )
 
-    # No source found
-
+    # No reliable source found.
     if not context.strip():
 
         return (
@@ -553,8 +614,7 @@ def ask(question, groq_api_key, tavily_api_key=None):
             []
         )
 
-    # Generate answer
-
+    # Generate grounded answer.
     llm = build_llm(groq_api_key)
 
     prompt = ChatPromptTemplate.from_template(
