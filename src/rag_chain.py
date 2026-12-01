@@ -2,7 +2,7 @@
 """
 HimSafar - RAG Pipeline
 
-1. Live questions -> Tavily first.
+1. Live information questions -> Tavily first.
 2. Normal travel questions -> Local ChromaDB first.
 3. Weak local retrieval -> Tavily fallback.
 4. Groq generates grounded answers.
@@ -16,6 +16,7 @@ Performance:
 """
 
 import os
+import re
 from functools import lru_cache
 
 from langchain_huggingface import HuggingFaceEmbeddings
@@ -25,7 +26,6 @@ from langchain.prompts import ChatPromptTemplate
 from langchain.schema.output_parser import StrOutputParser
 from tavily import TavilyClient
 
-# Import automatic ChromaDB initialization
 from build_index import ensure_vector_store
 
 
@@ -45,7 +45,6 @@ PERSIST_DIR = os.path.abspath(
     )
 )
 
-# Must match build_index.py
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
 DISTANCE_THRESHOLD = 2.0
@@ -108,10 +107,10 @@ NO_SOURCE_MESSAGE = (
 # =========================================
 
 def needs_live_search(question):
-    """Detect questions requiring current information."""
+    """Detect questions that require current information."""
 
     live_keywords = [
-        # Existing keywords
+        # Existing live-information keywords
         "latest",
         "current",
         "currently",
@@ -151,12 +150,29 @@ def needs_live_search(question):
         "kaza to manali"
     ]
 
-    question_lower = question.lower()
+    question_lower = question.lower().strip()
 
-    return any(
-        keyword in question_lower
-        for keyword in live_keywords
-    )
+    # Match complete words/phrases instead of accidental
+    # partial matches inside unrelated words.
+    matched_keywords = []
+
+    for keyword in live_keywords:
+        pattern = (
+            r"(?<!\w)"
+            + re.escape(keyword)
+            + r"(?!\w)"
+        )
+
+        if re.search(pattern, question_lower):
+            matched_keywords.append(keyword)
+
+    print("\n========== LIVE SEARCH DEBUG ==========")
+    print("Question:", question)
+    print("Matched live keywords:", matched_keywords)
+    print("Live search required:", bool(matched_keywords))
+    print("=======================================\n")
+
+    return bool(matched_keywords)
 
 
 # =========================================
@@ -238,7 +254,6 @@ def load_vector_store():
 
     print("DEBUG: Checking ChromaDB index...")
 
-    # Build the database automatically if it does not exist.
     ensure_vector_store()
 
     print("DEBUG: Initializing embedding model...")
@@ -247,9 +262,7 @@ def load_vector_store():
         model_name=EMBEDDING_MODEL
     )
 
-    # Use the default collection.
-    # This must match build_index.py.
-
+    # Use the default collection to match build_index.py.
     vector_store = Chroma(
         persist_directory=PERSIST_DIR,
         embedding_function=embeddings
@@ -273,6 +286,7 @@ def retrieve_local_documents(question, vector_store):
     )
 
     if not results:
+        print("DEBUG: ChromaDB returned no documents.")
         return []
 
     print("\n========== RETRIEVAL DEBUG ==========")
@@ -289,7 +303,7 @@ def retrieve_local_documents(question, vector_store):
             )
         )
 
-        print(f"Content: {doc.page_content[:200]}")
+        print("Content:", doc.page_content[:200])
 
     print("=====================================\n")
 
@@ -298,6 +312,11 @@ def retrieve_local_documents(question, vector_store):
         for doc, score in results
         if score <= DISTANCE_THRESHOLD
     ]
+
+    print(
+        f"DEBUG: Relevant local documents: "
+        f"{len(relevant_docs)} out of {len(results)}"
+    )
 
     return relevant_docs
 
@@ -316,11 +335,14 @@ def get_context(question, vector_store, tavily_api_key=None):
         Tavily if local retrieval is insufficient.
     """
 
-    # STEP 1: LIVE QUESTIONS
+    # STEP 1: CHECK IF QUESTION NEEDS LIVE INFORMATION
 
-    if needs_live_search(question):
+    is_live_question = needs_live_search(question)
+
+    if is_live_question:
 
         print("DEBUG: Live information question detected.")
+        print("DEBUG: Using Tavily web search first.")
 
         if not tavily_api_key:
 
@@ -340,7 +362,7 @@ def get_context(question, vector_store, tavily_api_key=None):
 
             if sources and web_context.strip():
 
-                print("DEBUG: Using Tavily web search.")
+                print("DEBUG: Tavily search successful.")
 
                 return web_context, "web", sources
 
@@ -351,6 +373,9 @@ def get_context(question, vector_store, tavily_api_key=None):
         return "", "general_knowledge", []
 
     # STEP 2: NORMAL QUESTIONS - LOCAL FIRST
+
+    print("DEBUG: Normal travel question detected.")
+    print("DEBUG: Trying local ChromaDB first.")
 
     try:
 
@@ -378,6 +403,8 @@ def get_context(question, vector_store, tavily_api_key=None):
     # STEP 3: TAVILY FALLBACK
 
     if tavily_api_key:
+
+        print("DEBUG: Trying Tavily fallback.")
 
         try:
 
