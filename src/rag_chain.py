@@ -1,12 +1,12 @@
+
 """
-rag_chain.py
-------------
-HimSafar - Final RAG pipeline.
+HimSafar - RAG Pipeline
 
 1. Live questions -> Tavily first.
 2. Normal travel questions -> Local ChromaDB first.
 3. Weak local retrieval -> Tavily fallback.
 4. Groq generates grounded answers.
+5. ChromaDB is automatically created if missing.
 
 Performance:
 - Cached ChromaDB and embeddings.
@@ -25,18 +25,29 @@ from langchain.prompts import ChatPromptTemplate
 from langchain.schema.output_parser import StrOutputParser
 from tavily import TavilyClient
 
+# Import automatic ChromaDB initialization
+from build_index import ensure_vector_store
+
+
 # =========================================
 # CONFIGURATION
 # =========================================
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
 PERSIST_DIR = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "data", "processed", "chroma_db")
+    os.path.join(
+        BASE_DIR,
+        "..",
+        "data",
+        "processed",
+        "chroma_db"
+    )
 )
 
 # Must match build_index.py
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
-# Chroma distance cutoff: starting value, tune only if needed.
 DISTANCE_THRESHOLD = 2.0
 
 TOP_K = 4
@@ -96,7 +107,6 @@ NO_SOURCE_MESSAGE = (
 # LIVE SEARCH DETECTION
 # =========================================
 
-
 def needs_live_search(question):
     """Detect questions requiring current information."""
 
@@ -125,29 +135,33 @@ def needs_live_search(question):
         "weather update",
         "snow update",
         "current status",
-        # New distance and travel keywords
+
+        # Distance and travel keywords
         "distance",
         "how far",
         "travel time",
         "how long does it take",
+        "how much time",
+        "journey time",
         "route",
         "road distance",
         "driving distance",
         "distance between",
         "manali to kaza",
-        "kaza to manali" "how much time",
-        "journey time",
+        "kaza to manali"
     ]
 
     question_lower = question.lower()
 
-    return any(keyword in question_lower for keyword in live_keywords)
+    return any(
+        keyword in question_lower
+        for keyword in live_keywords
+    )
 
 
 # =========================================
 # DOCUMENT FORMATTING
 # =========================================
-
 
 def format_docs(docs):
     """Format local documents."""
@@ -155,10 +169,13 @@ def format_docs(docs):
     formatted = []
 
     for doc in docs:
+        source = os.path.basename(
+            doc.metadata.get("source", "unknown")
+        )
 
-        source = os.path.basename(doc.metadata.get("source", "unknown"))
-
-        formatted.append(f"[Local source: {source}]\n{doc.page_content}")
+        formatted.append(
+            f"[Local source: {source}]\n{doc.page_content}"
+        )
 
     return "\n\n---\n\n".join(formatted)
 
@@ -175,7 +192,6 @@ def format_web_results(results):
         url = result.get("url", "")
 
         if content:
-
             formatted.append(
                 f"[Web source: {title}]\n"
                 f"URL: {url}\n"
@@ -188,7 +204,6 @@ def format_web_results(results):
 # =========================================
 # TAVILY WEB SEARCH
 # =========================================
-
 
 @lru_cache(maxsize=4)
 def get_tavily_client(api_key):
@@ -209,7 +224,7 @@ def web_search(query, tavily_api_key):
         query=f"{query} Himachal Pradesh",
         search_depth="basic",
         max_results=WEB_MAX_RESULTS,
-        include_answer=False,
+        include_answer=False
     )
 
 
@@ -217,24 +232,28 @@ def web_search(query, tavily_api_key):
 # LOAD CHROMADB
 # =========================================
 
-
 @lru_cache(maxsize=1)
 def load_vector_store():
-    """Load and cache ChromaDB."""
+    """Automatically initialize and cache ChromaDB."""
 
-    if not os.path.exists(PERSIST_DIR):
+    print("DEBUG: Checking ChromaDB index...")
 
-        raise FileNotFoundError(
-            "ChromaDB index not found. " "Run py src/build_index.py first."
-        )
+    # Build the database automatically if it does not exist.
+    ensure_vector_store()
 
-    embeddings = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL)
+    print("DEBUG: Initializing embedding model...")
 
-    # IMPORTANT:
-    # build_index.py uses the default collection.
-    # Therefore, do not specify collection_name here.
+    embeddings = HuggingFaceEmbeddings(
+        model_name=EMBEDDING_MODEL
+    )
 
-    vector_store = Chroma(persist_directory=PERSIST_DIR, embedding_function=embeddings)
+    # Use the default collection.
+    # This must match build_index.py.
+
+    vector_store = Chroma(
+        persist_directory=PERSIST_DIR,
+        embedding_function=embeddings
+    )
 
     print("DEBUG: ChromaDB loaded successfully.")
 
@@ -245,11 +264,13 @@ def load_vector_store():
 # LOCAL RETRIEVAL
 # =========================================
 
-
 def retrieve_local_documents(question, vector_store):
     """Retrieve relevant local documents."""
 
-    results = vector_store.similarity_search_with_score(question, k=TOP_K)
+    results = vector_store.similarity_search_with_score(
+        question,
+        k=TOP_K
+    )
 
     if not results:
         return []
@@ -260,12 +281,23 @@ def retrieve_local_documents(question, vector_store):
 
         print(f"\nDOCUMENT {index + 1}")
         print(f"Distance: {score:.4f}")
-        print("Source:", os.path.basename(doc.metadata.get("source", "unknown")))
+
+        print(
+            "Source:",
+            os.path.basename(
+                doc.metadata.get("source", "unknown")
+            )
+        )
+
         print(f"Content: {doc.page_content[:200]}")
 
     print("=====================================\n")
 
-    relevant_docs = [doc for doc, score in results if score <= DISTANCE_THRESHOLD]
+    relevant_docs = [
+        doc
+        for doc, score in results
+        if score <= DISTANCE_THRESHOLD
+    ]
 
     return relevant_docs
 
@@ -273,7 +305,6 @@ def retrieve_local_documents(question, vector_store):
 # =========================================
 # RETRIEVE LOCAL OR WEB CONTEXT
 # =========================================
-
 
 def get_context(question, vector_store, tavily_api_key=None):
     """
@@ -299,7 +330,10 @@ def get_context(question, vector_store, tavily_api_key=None):
 
         try:
 
-            web_results = web_search(question, tavily_api_key)
+            web_results = web_search(
+                question,
+                tavily_api_key
+            )
 
             sources = web_results.get("results", [])
             web_context = format_web_results(web_results)
@@ -308,7 +342,7 @@ def get_context(question, vector_store, tavily_api_key=None):
 
                 print("DEBUG: Using Tavily web search.")
 
-                return (web_context, "web", sources)
+                return web_context, "web", sources
 
         except Exception as e:
 
@@ -320,13 +354,20 @@ def get_context(question, vector_store, tavily_api_key=None):
 
     try:
 
-        relevant_docs = retrieve_local_documents(question, vector_store)
+        relevant_docs = retrieve_local_documents(
+            question,
+            vector_store
+        )
 
         if relevant_docs:
 
             print("DEBUG: Using local knowledge base.")
 
-            return (format_docs(relevant_docs), "local", relevant_docs)
+            return (
+                format_docs(relevant_docs),
+                "local",
+                relevant_docs
+            )
 
         print("DEBUG: Local retrieval insufficient.")
 
@@ -340,7 +381,10 @@ def get_context(question, vector_store, tavily_api_key=None):
 
         try:
 
-            web_results = web_search(question, tavily_api_key)
+            web_results = web_search(
+                question,
+                tavily_api_key
+            )
 
             sources = web_results.get("results", [])
             web_context = format_web_results(web_results)
@@ -349,7 +393,7 @@ def get_context(question, vector_store, tavily_api_key=None):
 
                 print("DEBUG: Using Tavily fallback.")
 
-                return (web_context, "web", sources)
+                return web_context, "web", sources
 
         except Exception as e:
 
@@ -368,24 +412,23 @@ def get_context(question, vector_store, tavily_api_key=None):
 # GROQ MODEL
 # =========================================
 
-
 @lru_cache(maxsize=4)
 def build_llm(groq_api_key):
     """Create and cache Groq client."""
 
     if not groq_api_key:
-
         raise ValueError("Groq API key is missing.")
 
     return ChatGroq(
-        groq_api_key=groq_api_key, model_name="openai/gpt-oss-20b", temperature=0
+        groq_api_key=groq_api_key,
+        model_name="openai/gpt-oss-20b",
+        temperature=0
     )
 
 
 # =========================================
 # MAIN ASK FUNCTION
 # =========================================
-
 
 def ask(question, groq_api_key, tavily_api_key=None):
     """
@@ -398,39 +441,50 @@ def ask(question, groq_api_key, tavily_api_key=None):
     # STEP 1: VALIDATE
 
     if not question or not question.strip():
-
         raise ValueError("Please enter a valid question.")
 
     if not groq_api_key:
-
         raise ValueError("Groq API key is missing.")
 
     question = question.strip()
 
-    # STEP 2: LOAD CACHED DATABASE
+    # STEP 2: LOAD DATABASE
 
     vector_store = load_vector_store()
 
     # STEP 3: RETRIEVE CONTEXT
 
     context, source_type, raw_sources = get_context(
-        question, vector_store, tavily_api_key
+        question,
+        vector_store,
+        tavily_api_key
     )
 
     # STEP 4: NO SOURCE FOUND
 
     if not context.strip():
 
-        return (NO_SOURCE_MESSAGE, "general_knowledge", [])
+        return (
+            NO_SOURCE_MESSAGE,
+            "general_knowledge",
+            []
+        )
 
     # STEP 5: GENERATE ANSWER
 
     llm = build_llm(groq_api_key)
 
-    prompt = ChatPromptTemplate.from_template(PROMPT_TEMPLATE)
+    prompt = ChatPromptTemplate.from_template(
+        PROMPT_TEMPLATE
+    )
 
     chain = prompt | llm | StrOutputParser()
 
-    answer = chain.invoke({"context": context, "question": question})
+    answer = chain.invoke(
+        {
+            "context": context,
+            "question": question
+        }
+    )
 
     return answer, source_type, raw_sources
